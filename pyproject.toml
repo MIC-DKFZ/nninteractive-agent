@@ -14,6 +14,7 @@ dependencies = [
     "matplotlib",
     "pillow",
     "SimpleITK",
+    "nibabel",  # NIfTI files whose axes ITK refuses as not perpendicular
     "tifffile",
     # Torch-free remote client for nninteractive-server.
     "nninteractive-client>=2.6.0",

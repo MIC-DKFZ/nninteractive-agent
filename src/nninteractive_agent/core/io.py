@@ -16,6 +16,7 @@ from typing import Optional
 import numpy as np
 
 SITK_SUFFIXES = (".nii", ".nii.gz", ".nrrd", ".mha", ".mhd", ".gz")
+NIFTI_SUFFIXES = (".nii", ".nii.gz")
 PIL_SUFFIXES = (".png", ".jpg", ".jpeg", ".bmp")
 TIFF_SUFFIXES = (".tif", ".tiff")
 
@@ -37,6 +38,9 @@ class LoadedImage:
     orientation: tuple = (None, None, None)
     sitk_reference: object = None  # SimpleITK image whose geometry masks are saved with
     notes: list = field(default_factory=list)
+    # NIfTI header of a file that ITK refuses (axes not exactly perpendicular) and nibabel read instead:
+    # NIfTI masks are saved with it, so they carry the image's own geometry.
+    nifti_header: object = None
 
     @property
     def shape(self) -> tuple:
@@ -79,10 +83,60 @@ def _orientation_from_direction(direction: np.ndarray, ndim: int) -> tuple:
     return tuple(letters)
 
 
+def _read_nifti_nibabel(path: Path):
+    """Read a NIfTI file that ITK refuses because its axes are not exactly perpendicular.
+
+    Many files are off by a rounding error in the stored affine (sform only, no qform). nibabel reads
+    them; the SimpleITK image built here has the same voxel array, spacing and origin, and the
+    perpendicular direction nearest to the file's. Returns (image, nibabel header, notes).
+    """
+    import nibabel as nib
+    import SimpleITK as sitk
+
+    nii = nib.load(str(path))
+    data = np.asanyarray(nii.dataobj)
+    if data.dtype.fields is not None:
+        raise ValueError(f"{path.name}: NIfTI data type {nii.get_data_dtype()} is not supported")
+    if data.dtype == np.float64 and nii.get_data_dtype() != np.float64:
+        data = data.astype(np.float32)  # scaled integers (scl_slope/scl_inter)
+    while data.ndim > 3 and data.shape[-1] == 1:
+        data = data[..., 0]
+    if data.ndim == 2:
+        data = data[..., None]
+    if data.ndim != 3:
+        raise ValueError(f"{path.name}: expected a 2D or 3D image, got shape {data.shape}")
+    affine = nii.affine
+    zooms = np.linalg.norm(affine[:3, :3], axis=0)
+    if not np.all(zooms > 0):
+        raise ValueError(f"{path.name}: the NIfTI affine has a zero axis")
+    cosines = affine[:3, :3] / zooms
+    u, _, vt = np.linalg.svd(cosines)
+    ras_to_lps = np.diag([-1.0, -1.0, 1.0])
+    # NIfTI array (i, j, k) -> ITK array (k, j, i)
+    img = sitk.GetImageFromArray(np.ascontiguousarray(data.transpose(2, 1, 0)))
+    img.SetSpacing([float(z) for z in zooms])
+    img.SetDirection((ras_to_lps @ (u @ vt)).ravel().tolist())
+    img.SetOrigin((ras_to_lps @ affine[:3, 3]).tolist())
+    notes = []
+    gram = np.clip(cosines.T @ cosines, -1.0, 1.0)
+    off = float(np.max(np.abs(gram - np.eye(3))))
+    if off > 1e-3:
+        angle = float(np.max(np.abs(90.0 - np.degrees(np.arccos(gram[~np.eye(3, dtype=bool)])))))
+        notes.append(f"the file's axes are {angle:.2g} degrees off perpendicular (sheared voxel grid); "
+                     "views and volumes treat them as perpendicular")  # fmt: skip
+    return img, nii.header, notes
+
+
 def _load_sitk(path: Path) -> LoadedImage:
     import SimpleITK as sitk
 
-    img = sitk.ReadImage(str(path))
+    nifti_header, notes = None, []
+    try:
+        img = sitk.ReadImage(str(path))
+    except RuntimeError as e:
+        if _suffix(path) not in NIFTI_SUFFIXES or "orthonormal" not in str(e):
+            raise
+        img, nifti_header, notes = _read_nifti_nibabel(path)
     arr = sitk.GetArrayFromImage(img)
     spacing = tuple(float(s) for s in img.GetSpacing()[::-1])
     dim = img.GetDimension()
@@ -99,7 +153,7 @@ def _load_sitk(path: Path) -> LoadedImage:
         rgb = rgb[None] if rgb is not None else None
     if arr.ndim != 3:
         raise ValueError(f"{path.name}: expected a 2D or 3D image, got shape {arr.shape}")
-    return LoadedImage(arr, spacing, str(path), rgb, tuple(orientation), img)
+    return LoadedImage(arr, spacing, str(path), rgb, tuple(orientation), img, notes, nifti_header)
 
 
 def _from_array(arr: np.ndarray, path: Path, channel: Optional[int]) -> LoadedImage:
@@ -165,7 +219,9 @@ def save_mask(mask: np.ndarray, path, image: LoadedImage) -> Path:
     dtype = np.uint8 if mask.max(initial=0) < 256 else np.uint16
     mask = mask.astype(dtype, copy=False)
     suffix = _suffix(path)
-    if suffix in SITK_SUFFIXES:
+    if suffix in NIFTI_SUFFIXES and image.nifti_header is not None:
+        _save_nifti_nibabel(mask, path, image.nifti_header)
+    elif suffix in SITK_SUFFIXES:
         import SimpleITK as sitk
 
         ref = image.sitk_reference
@@ -186,6 +242,19 @@ def save_mask(mask: np.ndarray, path, image: LoadedImage) -> Path:
     else:
         np.save(path, mask)
     return path
+
+
+def _save_nifti_nibabel(mask: np.ndarray, path: Path, header) -> None:
+    """Save a mask with the NIfTI header of its image (read with nibabel): same affine, sform and qform."""
+    import nibabel as nib
+
+    hdr = header.copy()
+    hdr.set_data_dtype(mask.dtype)
+    hdr.set_slope_inter(1, 0)
+    hdr["cal_min"], hdr["cal_max"] = 0, 0
+    klass = nib.Nifti2Image if isinstance(hdr, nib.Nifti2Header) else nib.Nifti1Image
+    # ITK array (k, j, i) -> NIfTI array (i, j, k)
+    nib.save(klass(mask.transpose(2, 1, 0), None, header=hdr), str(path))
 
 
 def default_mask_suffix(image: LoadedImage) -> str:
