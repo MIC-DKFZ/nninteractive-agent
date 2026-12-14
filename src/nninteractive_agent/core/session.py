@@ -53,10 +53,15 @@ def probe(spec: str | None = None) -> dict:
     return {"spec": spec, "where": f"{model_id} in {folder}", "license": _license_file(folder)}
 
 
+class SessionRestoreError(RuntimeError):
+    """The server dropped the session and a new one could not be given the old state."""
+
+
 class Reconnecting:
     """A session that survives the server dropping it (idle timeout, server restart): on the server's
     ``SessionExpiredError`` it calls ``restore()`` for a new, fully restored session and repeats the
-    call once. Attributes and ``close`` pass straight through."""
+    call once. If ``restore()`` fails, it raises ``SessionRestoreError`` and keeps the old session, so
+    the next call tries again. Attributes and ``close`` pass straight through."""
 
     def __init__(self, session, restore):
         self._session, self._restore = session, restore
@@ -72,7 +77,13 @@ class Reconnecting:
             except Exception as e:
                 if type(e).__name__ != "SessionExpiredError":
                     raise
-                old, self._session = self._session, self._restore()
+                try:
+                    new = self._restore()
+                except Exception as restore_error:
+                    raise SessionRestoreError(
+                        f"the nnInteractive server closed this session and restoring it failed: {restore_error!r}"
+                    ) from restore_error
+                old, self._session = self._session, new
                 try:  # the lease is gone; this stops the old client's heartbeat and connection
                     old.close()
                 except Exception:  # noqa: BLE001, S110 - best effort

@@ -1,11 +1,14 @@
 """Downsampled segmentation of large objects: resampling and the workspace mode (fake session)."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from test_workspace import FakeSession
 
-from nninteractive_agent.core import scale
+from nninteractive_agent.core import scale, workspace
 from nninteractive_agent.core.io import LoadedImage
+from nninteractive_agent.core.session import SessionRestoreError
 from nninteractive_agent.core.workspace import AgentWorkspace
 from nninteractive_agent.tools import call_tool
 
@@ -93,3 +96,92 @@ def test_python_edit_of_the_buffer_reaches_the_session(ws):
     out = call_tool(ws, "python", {"code": "ws.buffer[:] = 0\nws.buffer[4:7, 30:35, 30:35] = 1"})
     assert "ws.buffer was changed" in out.text and "75 voxels" in out.text
     assert ws.session.buf.sum() == 75 and ws._prev.sum() == 75  # the fake keeps the sent mask as its state
+
+
+class ConnectError(Exception):
+    pass
+
+
+class SessionExpiredError(Exception):  # Reconnecting recognizes the server's error by this name
+    pass
+
+
+@pytest.fixture
+def flaky(tmp_path, monkeypatch):
+    """A workspace on a fake remote server that can go down (ConnectError) and drop sessions (epoch)."""
+    monkeypatch.setattr(scale, "TARGET_EXTENT", 16)
+    monkeypatch.setattr(scale, "THRESHOLD_EXTENT", 16)
+    server = SimpleNamespace(up=True, epoch=0, refuse_new=0)
+
+    class FlakySession(FakeSession):
+        def __init__(self):
+            if server.refuse_new:
+                server.refuse_new -= 1
+                raise ConnectError("no new session")
+            self.epoch = server.epoch
+
+        def _check(self):
+            if not server.up:
+                raise ConnectError("server down")
+            if self.epoch != server.epoch:
+                raise SessionExpiredError("lease expired")
+
+        def set_image(self, image, props=None):
+            self._check()
+            super().set_image(image, props)
+
+        def set_target_buffer(self, buf):
+            self._check()
+            super().set_target_buffer(buf)
+
+        def reset_interactions(self):
+            self._check()
+            super().reset_interactions()
+
+        def add_bbox_interaction(self, bbox, include_interaction, run_prediction=True):
+            self._check()
+            return super().add_bbox_interaction(bbox, include_interaction, run_prediction)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(workspace, "make_session", lambda spec=None: FlakySession())
+    w = AgentWorkspace(session_spec="http://fake", workdir=tmp_path)
+    data = np.random.default_rng(0).normal(100, 10, (20, 40, 40)).astype(np.float32)
+    w.set_image(LoadedImage(data, (1.0, 1.0, 1.0), "fake.npy"))
+    return w, server
+
+
+def test_failed_switch_of_the_downsampling_keeps_the_session_restorable(flaky):
+    ws, server = flaky
+    ws.new_object("a", extent=[10, 30, 20])
+    old = ws._session_factors
+    assert old == (1.0, 1.88, 1.25)
+    ws.discard()
+    server.up = False
+    with pytest.raises(ConnectError):
+        ws.new_object("b", extent=[20, 18, 20])  # another resolution
+    # the workspace still describes the old resolution
+    assert ws._session_factors == old and ws._low.shape == scale.low_shape((20, 40, 40), old)
+    assert old not in ws._low_images  # only the new resolution is cached: a restore downsamples again
+    # the server is back but dropped the session: restored at the old resolution, then switched
+    server.up, server.epoch = True, 1
+    ws.new_object("b", extent=[20, 18, 20])
+    assert ws._session_factors == (1.25, 1.0, 1.25) and ws.session.buf is ws._low
+    assert ws.session.shape == ws._low.shape == scale.low_shape((20, 40, 40), (1.25, 1.0, 1.25))
+    assert "nnInteractive server had closed this session" in ws._notes[-1]
+    ws.bbox([5, 4, 4], [5, 35, 35])
+    assert ws.buffer[5, 4:35, 4:35].all()
+
+
+def test_a_new_image_starts_a_fresh_session_when_the_old_one_cannot_be_restored(flaky):
+    ws, server = flaky
+    ws.new_object("a", extent=[10, 30, 20])
+    server.epoch, server.refuse_new = 1, 1  # the session is gone and restoring it fails
+    with pytest.raises(SessionRestoreError):
+        ws.bbox([5, 4, 4], [5, 35, 35])
+    server.epoch, server.refuse_new = 2, 1
+    data = np.random.default_rng(1).normal(100, 10, (12, 30, 30)).astype(np.float32)
+    ws.set_image(LoadedImage(data, (1.0, 1.0, 1.0), "other.npy"))  # recovers without close()
+    assert ws.session.shape == (12, 30, 30) and ws.current is None
+    assert ws.new_object("b").text.startswith("new object 'b'")

@@ -29,7 +29,7 @@ from scipy import ndimage as ndi
 from . import metrics, pyguard, raster, render, scale
 from .io import LoadedImage, default_mask_suffix, describe_orientation, load_image, save_mask
 from .render import Overlay, Prompt
-from .session import Reconnecting, make_session, model_license, resolve_spec
+from .session import Reconnecting, SessionRestoreError, make_session, model_license, resolve_spec
 
 SOFT_TISSUE_WINDOW = (-160.0, 240.0)
 
@@ -151,7 +151,13 @@ class AgentWorkspace:
         if self.session is None:
             self.session = self._connect()
         t0 = time.time()
-        self.session.set_image(img.model_input(), {"spacing": list(img.spacing)})
+        try:
+            self.session.set_image(img.model_input(), {"spacing": list(img.spacing)})
+        except SessionRestoreError:
+            # A new image needs nothing from the old session: start a fresh one.
+            self.close()
+            self.session = self._connect()
+            self.session.set_image(img.model_input(), {"spacing": list(img.spacing)})
         self.buffer = np.zeros(img.shape, dtype=np.uint8)
         self.session.set_target_buffer(self.buffer)
         self._prev = np.zeros_like(self.buffer)
@@ -193,7 +199,10 @@ class AgentWorkspace:
             raw.set_image(img.model_input(), {"spacing": list(img.spacing)})
             raw.set_target_buffer(self.buffer)
         else:
-            data = self._low_images[self._session_factors]
+            data = self._low_images.get(self._session_factors)
+            if data is None:  # not cached: downsample again
+                data = scale.downsample_image(img.data, self._session_factors)
+                self._low_images = {self._session_factors: data}
             raw.set_image(data[None], {"spacing": [s * f for s, f in zip(img.spacing, self._session_factors)]})
             raw.set_target_buffer(self._low)
         if mask is not None and mask.any():
@@ -279,22 +288,26 @@ class AgentWorkspace:
         return Result(msg + switched)
 
     def _use_factors(self, factors: tuple) -> str:
-        """Give the session the image at the resolution an object is segmented on."""
+        """Give the session the image at the resolution an object is segmented on.
+
+        The workspace switches only once the session has taken the image and the target buffer. If the
+        switch fails (e.g. the server is unreachable), the workspace still describes the old resolution,
+        which a restored session gets (downsampled again if needed), and the next call tries again."""
         if factors == self._session_factors:
             return ""
         img, t0 = self.image, time.time()
         if factors == scale.FULL:
             self.session.set_image(img.model_input(), {"spacing": list(img.spacing)})
             self.session.set_target_buffer(self.buffer)
-            self._low = None
+            low = None
         else:
             if factors not in self._low_images:
                 self._low_images = {factors: scale.downsample_image(img.data, factors)}  # keep one copy
             data = self._low_images[factors]
             self.session.set_image(data[None], {"spacing": [s * f for s, f in zip(img.spacing, factors)]})
-            self._low = np.zeros(data.shape, dtype=np.uint8)
-            self.session.set_target_buffer(self._low)
-        self._session_factors = factors
+            low = np.zeros(data.shape, dtype=np.uint8)
+            self.session.set_target_buffer(low)
+        self._low, self._session_factors = low, factors
         what = "full-resolution image" if factors == scale.FULL else f"image at {scale.describe(factors)}"
         return f" ({what} sent to nnInteractive in {time.time() - t0:.1f} s)"
 
