@@ -27,7 +27,8 @@ server and the skill, configured for the run only (your own settings are not tou
 lists the targets in order and asks for each to be committed before the next; each target is scored
 as its object was at its own last commit, so a later object that takes voxels from an earlier one
 (a tumour inside the liver) does not count against the earlier one. nnInteractive runs on this
-machine with the official weights unless ``--server`` names an nninteractive-server.
+machine with the official v1.0 weights, as in the published results, unless ``--server`` names another
+model (``local:<model id>``) or an nninteractive-server.
 ``--no-image-info`` (agent tracks) tells the agent nothing about the image: the request says only
 "This is an image", and the agent works in a folder and on a link to the image whose names do not say
 what it shows (results in ``<config>-noinfo``).
@@ -64,6 +65,7 @@ import prepare  # noqa: E402  (checksums of the built data)
 TOOL_PREFIX = "mcp__plugin_nninteractive_nninteractive__"
 AGENT_TRACKS = ("unguided", "guided")
 TRACKS = (*AGENT_TRACKS, "point", *(f"oracle-{k}" for k in oracle.KINDS), "voxtell")
+DEFAULT_SERVER = "local:nnInteractive_v1.0"  # the model of the published results, not nnInteractive's current default
 INSTRUCTIONS = (
     "You segment images with the nninteractive tools. Before the first nninteractive tool call, {load} and "
     "follow it. Work autonomously: there is no human to answer questions during the run."
@@ -716,7 +718,8 @@ def main() -> None:
     ap.add_argument("--model", default="opus", help="claude: opus, sonnet, ... or the --llm-url server's model; codex: its model")
     ap.add_argument("--effort", default="medium")
     ap.add_argument("--llm-url", default=None, help="claude only: an Anthropic-compatible server (e.g. vLLM)")
-    ap.add_argument("--server", default="local", help="nnInteractive: 'local' (this machine, official weights; default) or an nninteractive-server URL")
+    ap.add_argument("--server", default=DEFAULT_SERVER, help="nnInteractive: 'local:<model id>' (this machine; default: %(default)s, "
+                    "the model of the published results), 'local' (its current default model) or an nninteractive-server URL")
     ap.add_argument("--prompts", type=int, default=5, help="oracle tracks: prompts per target")
     ap.add_argument("--voxtell", default="voxtell-predict", help="voxtell track: the command that runs VoxTell's "
                     "CLI, e.g. 'conda run -n voxtell voxtell-predict' (VoxTell needs its own environment)")  # fmt: skip

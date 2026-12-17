@@ -243,8 +243,11 @@ provider does not train on your conversations (the model-training setting of you
 account), and do not send feedback on these runs. The point, oracle and VoxTell tracks, and agents
 on an open model that you serve yourself, keep the images on your machine.
 
-nnInteractive runs on your machine with its official weights (`--server local`, the default). A
-server with another checkpoint gives other numbers: compare only runs on the same backend.
+nnInteractive runs on your machine with its official v1.0 weights (`--server local:nnInteractive_v1.0`,
+the default), because the results above were made with them. Outside the benchmark, the agent uses
+nnInteractive's current default model, which is newer. To benchmark that one, name it and give the
+results their own folder: `--server local:nnInteractive_v2.0 --tag v2.0`. Another model gives other
+numbers: compare only runs with the same one.
 
 ## License
 
